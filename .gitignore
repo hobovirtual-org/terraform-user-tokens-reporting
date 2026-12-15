@@ -1,0 +1,2 @@
+# Exported reports contain user details; keep them out of version control.
+*.json
