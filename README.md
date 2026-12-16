@@ -106,6 +106,9 @@ Run these commands from this directory.
   `before-cutoff` and `status` fields added to each token. The file is readable
   only by you, and an existing file is overwritten.
 - `--json`: print that JSON to stdout instead of the table.
+- `--cutoff-date YYYY-MM-DD`: override the cutoff date.
+- `--revoke`: dry run; see [Revoking old tokens](#revoking-old-tokens).
+- `--yes`: with `--revoke`, actually revoke the tokens.
 
 For example:
 
@@ -141,6 +144,8 @@ Run these commands from this directory.
   the file is readable only by you.
 - `-Json`: print that JSON instead of the table.
 - `-CutoffDate YYYY-MM-DD`: override the cutoff date.
+- `-Revoke`: dry run; see [Revoking old tokens](#revoking-old-tokens).
+- `-Yes`: with `-Revoke`, actually revoke the tokens.
 
 For example:
 
@@ -150,6 +155,44 @@ For example:
 
 The JSON has the same fields as the Bash script's, but token timestamps are
 normalized to UTC, and the script hash is of `user-token-inventory.ps1`.
+
+## Revoking old tokens
+
+Both scripts can revoke the active tokens created before the cutoff date.
+Revoking is permanent and cannot be undone, so it takes two steps:
+
+1. **Preview** (the default): add `--revoke` (`-Revoke` in PowerShell). The
+   report gains an `ACTION` column showing `would revoke` for each token that
+   would be revoked, and nothing is changed.
+
+   ```bash
+   bash user-token-inventory.sh --revoke --cutoff-date 2026-12-15
+   ```
+
+2. **Revoke**: after reviewing the preview, add `--yes` (`-Yes`).
+
+   ```bash
+   bash user-token-inventory.sh --revoke --yes --cutoff-date 2026-12-15 --output revoked.json
+   ```
+
+Safeguards:
+
+- Only **active** tokens created **before** the cutoff are revoked. Already
+  expired tokens are left alone.
+- The token used to run the script is **never revoked** (`skipped (token in
+  use)`), because it would cut off access, including for any automation using
+  it. If the script cannot tell which token is in use, it refuses to revoke.
+- `--yes` is rejected unless `--revoke` is also given.
+- Each token's result (`would revoke`, `revoked`, `failed (HTTP ...)`,
+  `skipped ...`) is shown in the table and recorded in the JSON (`revocation`
+  per token, plus a `report.revocation` summary), so the export documents what
+  was done. The recorded token list is the one from before revocation.
+- If any revocation fails, the script exits with a non-zero status.
+
+Revoking uses the HCP Terraform
+[delete token endpoint](https://developer.hashicorp.com/terraform/cloud-docs/api-docs/user-tokens#destroy-a-user-token),
+so only your own tokens can be revoked. Make sure nothing still depends on a
+token before revoking it; check the last-used date first.
 
 ## Manual procedure (UI)
 
@@ -188,5 +231,5 @@ The [user tokens API](https://developer.hashicorp.com/terraform/cloud-docs/api-d
 only lists tokens belonging to the authenticated user; it cannot inventory
 another user's tokens or all users in an organization. Organization and team
 tokens are not supported. The API does not return token secret values.
-The scripts make read-only requests to `app.terraform.io` and request the
-unpaginated token list.
+The scripts only read from `app.terraform.io` unless you use `--revoke --yes`
+(`-Revoke -Yes`), and request the unpaginated token list.

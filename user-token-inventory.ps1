@@ -18,6 +18,12 @@ Also write the report (user details, hashes, tokens) to this file as JSON. An ex
 .PARAMETER Json
 Print the JSON report to the pipeline instead of a table.
 
+.PARAMETER Revoke
+Dry run: shows the active tokens created before the cutoff that would be revoked. The token used to run the script is never revoked.
+
+.PARAMETER Yes
+With -Revoke, actually revokes those tokens.
+
 .EXAMPLE
 $secure = Read-Host 'HCP Terraform user token' -AsSecureString
 $env:TFE_TOKEN = [Net.NetworkCredential]::new('', $secure).Password
@@ -30,7 +36,9 @@ param(
     [ValidateSet('created', 'expiry')]
     [string]$Sort = 'expiry',
     [string]$OutputFile,
-    [switch]$Json
+    [switch]$Json,
+    [switch]$Revoke,
+    [switch]$Yes
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,6 +69,22 @@ function Invoke-Api([string]$Uri) {
     [pscustomobject]@{ Text = $text; Data = (ConvertFrom-Json -InputObject $text) }
 }
 
+# Returns the HTTP status code of a DELETE request.
+function Invoke-ApiDelete([string]$Uri) {
+    try {
+        $response = Invoke-WebRequest -Uri $Uri -Method Delete -UseBasicParsing -Headers @{
+            Authorization  = "Bearer $env:TFE_TOKEN"
+            'Content-Type' = 'application/vnd.api+json'
+        }
+        return [int]$response.StatusCode
+    }
+    catch {
+        $failedResponse = $_.Exception.Response
+        if ($null -ne $failedResponse -and $null -ne $failedResponse.StatusCode) { return [int]$failedResponse.StatusCode }
+        return 0
+    }
+}
+
 function Get-Sha256([string]$Text) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))) -replace '-', '').ToLowerInvariant() }
@@ -73,6 +97,9 @@ function Get-Property([object]$Object, [string]$Name) {
 }
 
 try {
+    if ($Yes -and -not $Revoke) {
+        throw '-Yes only applies with -Revoke.'
+    }
     if ([string]::IsNullOrEmpty($env:TFE_TOKEN)) {
         throw 'set TFE_TOKEN to an HCP Terraform user token.'
     }
@@ -113,6 +140,10 @@ try {
         'is-sso-login'       = Get-Property $userAttributes 'is-sso-login'
         'is-service-account' = Get-Property $userAttributes 'is-service-account'
     }
+    # The account response links to the token used for this request; it must never be revoked.
+    $currentTokenId = ''
+    $authTokenLink = [string](Get-Property (Get-Property $user 'links') 'auth-token')
+    if ($authTokenLink -match '/authentication-tokens/(at-[A-Za-z0-9]+)$') { $currentTokenId = $Matches[1] }
 
     $apiResponse = Invoke-Api "https://app.terraform.io/api/v2/users/$($user.id)/authentication-tokens"
     $data = Get-Property $apiResponse.Data 'data'
@@ -151,6 +182,31 @@ try {
     $report = @(@($tokens) | Where-Object { $_ } | Sort-Object -Property $keys | ForEach-Object { [pscustomobject]$_.Row })
 
     $before = @($report | Where-Object { $_.'before-cutoff' }).Count
+
+    $revokeMode = 'none'
+    $revokeFailed = 0
+    if ($Revoke) {
+        if (-not $currentTokenId) {
+            throw 'could not determine which token is in use; refusing to revoke.'
+        }
+        $revokeMode = if ($Yes) { 'revoke' } else { 'dry-run' }
+        foreach ($row in $report) {
+            $result = $null
+            if ($row.'before-cutoff' -and $row.status -eq 'active') {
+                if ($row.id -eq $currentTokenId) { $result = 'skipped (token in use)' }
+                elseif ($revokeMode -eq 'dry-run') { $result = 'would revoke' }
+                elseif ($row.id -notmatch '^at-[A-Za-z0-9]+$') { $result = 'failed (invalid token ID)'; $revokeFailed++ }
+                else {
+                    $statusCode = Invoke-ApiDelete "https://app.terraform.io/api/v2/authentication-tokens/$($row.id)"
+                    if ($statusCode -eq 204) { $result = 'revoked' }
+                    else { $result = "failed (HTTP $('{0:D3}' -f $statusCode))"; $revokeFailed++ }
+                }
+            }
+            $row | Add-Member -NotePropertyName 'revocation' -NotePropertyValue $result -Force
+        }
+    }
+    $countRevocation = { param($Filter) @($report | Where-Object { $null -ne $_.revocation -and (& $Filter $_.revocation) }).Count }
+
     $offset = ([DateTimeOffset]$cutoffLocal).Offset
     $offsetText = '{0}{1:hhmm}' -f $(if ($offset -lt [TimeSpan]::Zero) { '-' } else { '+' }), $offset
     $document = [ordered]@{
@@ -172,6 +228,15 @@ try {
         }
         'tokens' = $report
     }
+    if ($Revoke) {
+        $document.report['revocation'] = [ordered]@{
+            'mode'         = $revokeMode
+            'would-revoke' = & $countRevocation { param($r) $r -eq 'would revoke' }
+            'revoked'      = & $countRevocation { param($r) $r -eq 'revoked' }
+            'failed'       = & $countRevocation { param($r) $r.StartsWith('failed') }
+            'skipped'      = & $countRevocation { param($r) $r.StartsWith('skipped') }
+        }
+    }
     $jsonText = ConvertTo-Json -InputObject $document -Depth 6
 
     if ($OutputFile) {
@@ -186,6 +251,10 @@ try {
 
     if ($Json) {
         Write-Output $jsonText
+        if ($revokeFailed -gt 0) {
+            [Console]::Error.WriteLine("Error: $revokeFailed token(s) could not be revoked.")
+            exit 1
+        }
         exit 0
     }
 
@@ -195,14 +264,17 @@ try {
         if ($null -eq $Value -or "$Value" -eq '') { return '-' }
         return ("$Value" -replace '[\p{Cc}]', ' ')
     }
-    $headers = 'ID', 'DESCRIPTION', 'CREATED', 'LAST USED', 'EXPIRES', 'STATUS', 'FLAG'
+    $headers = @('ID', 'DESCRIPTION', 'CREATED', 'LAST USED', 'EXPIRES', 'STATUS', 'FLAG')
+    if ($Revoke) { $headers += 'ACTION' }
     $rows = New-Object 'System.Collections.Generic.List[object]'
     foreach ($token in $report) {
-        $rows.Add(@(
+        $cells = @(
             (& $clean $token.id), (& $clean $token.description), (& $clean $token.'created-at'),
             (& $clean $token.'last-used-at'), (& $clean $token.'expired-at'), (& $clean $token.status),
             $(if ($token.'before-cutoff') { "BEFORE $CutoffDate" } else { '-' })
-        ))
+        )
+        if ($Revoke) { $cells += (& $clean $token.revocation) }
+        $rows.Add($cells)
     }
 
     $widths = 0..($headers.Count - 1) | ForEach-Object {
@@ -237,6 +309,20 @@ try {
     foreach ($line in $lines) {
         if ($color -and $line.Highlight) { Write-Host $line.Text -ForegroundColor Yellow }
         else { Write-Output $line.Text }
+    }
+
+    if ($revokeMode -eq 'dry-run') {
+        Write-Output ''
+        Write-Output "Dry run: $($info.revocation.'would-revoke') active token(s) created before $CutoffDate would be revoked. Nothing was changed."
+        Write-Output 'Re-run with -Revoke -Yes to revoke them. The token used to run this script is never revoked.'
+    }
+    elseif ($revokeMode -eq 'revoke') {
+        Write-Output ''
+        Write-Output "Revoked $($info.revocation.revoked) token(s); $revokeFailed failed."
+    }
+    if ($revokeFailed -gt 0) {
+        [Console]::Error.WriteLine("Error: $revokeFailed token(s) could not be revoked.")
+        exit 1
     }
 }
 catch {

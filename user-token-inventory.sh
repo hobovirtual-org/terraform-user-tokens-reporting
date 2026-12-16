@@ -7,19 +7,32 @@ CUTOFF_DATE="${CUTOFF_DATE:-2026-12-15}"
 OUTPUT_JSON=false
 OUTPUT_FILE=""
 SORT_BY=expiry
+REVOKE=false
+ASSUME_YES=false
 
 usage() {
   echo "Usage: TFE_TOKEN=<user-token> [CUTOFF_DATE=YYYY-MM-DD] bash user-token-inventory.sh [options]"
   echo "Lists all user tokens, highlighting those created before CUTOFF_DATE (default $CUTOFF_DATE, local time)."
+  echo "  --cutoff-date DATE     Cutoff date (YYYY-MM-DD); overrides CUTOFF_DATE."
   echo "  --sort created|expiry  Sort by expiration date (default; tokens without an expiry go last) or creation date."
   echo "  --output FILE          Also write the report (user details, hashes, tokens) to FILE as JSON (overwrites an existing file)."
   echo "  --json                 Print the JSON report to stdout instead of a table."
+  echo "  --revoke               Dry run: show the active tokens created before the cutoff that would be revoked."
+  echo "  --yes                  With --revoke, actually revoke them. The token used to run this script is never revoked."
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --json) OUTPUT_JSON=true; shift ;;
+    --revoke) REVOKE=true; shift ;;
+    --yes) ASSUME_YES=true; shift ;;
+    --cutoff-date)
+      if [[ -z "${2:-}" ]]; then
+        echo "Error: --cutoff-date requires a date (YYYY-MM-DD)." >&2
+        exit 1
+      fi
+      CUTOFF_DATE=$2; shift 2 ;;
     --sort)
       if [[ "${2:-}" != "created" && "${2:-}" != "expiry" ]]; then
         echo "Error: --sort requires 'created' or 'expiry'." >&2
@@ -36,6 +49,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$ASSUME_YES" == true && "$REVOKE" != true ]]; then
+  echo "Error: --yes only applies with --revoke." >&2
+  exit 1
+fi
 if [[ -n "$OUTPUT_FILE" && -d "$OUTPUT_FILE" ]]; then
   echo "Error: --output path is a directory." >&2
   exit 1
@@ -74,6 +91,17 @@ api_get() {
       --header "Accept: application/vnd.api+json" "$1"
 }
 
+# Prints the HTTP status code of a DELETE request.
+api_delete() {
+  local escaped_token
+  escaped_token=${TFE_TOKEN//\\/\\\\}
+  escaped_token=${escaped_token//\"/\\\"}
+  printf 'header = "Authorization: Bearer %s"\n' "$escaped_token" |
+    curl -q --silent --show-error --config - --request DELETE \
+      --header "Content-Type: application/vnd.api+json" \
+      --output /dev/null --write-out '%{http_code}' "$1" || true
+}
+
 account=$(api_get "https://app.terraform.io/api/v2/account/details")
 user_id=$(printf '%s' "$account" | jq -er '
   .data as $user |
@@ -93,6 +121,9 @@ user_json=$(printf '%s' "$account" | jq -c '{
   "is-sso-login": .data.attributes["is-sso-login"],
   "is-service-account": .data.attributes["is-service-account"]
 }')
+# The account response links to the token used for this request; it must never be revoked.
+current_token_id=$(printf '%s' "$account" | jq -r '
+  ((.data.links["auth-token"] // "") | capture("/authentication-tokens/(?<id>at-[A-Za-z0-9]+)$").id)? // ""')
 
 tokens=$(api_get "https://app.terraform.io/api/v2/users/$user_id/authentication-tokens")
 
@@ -152,6 +183,39 @@ report=$(printf '%s' "$tokens" |
     end
   ')
 
+revoke_mode=none
+revoke_failed=0
+if [[ "$REVOKE" == true ]]; then
+  if [[ -z "$current_token_id" ]]; then
+    echo "Error: could not determine which token is in use; refusing to revoke." >&2
+    exit 1
+  fi
+  revoke_mode=$([[ "$ASSUME_YES" == true ]] && echo revoke || echo dry-run)
+  results='{}'
+  candidates=$(printf '%s' "$report" | jq -r --arg current "$current_token_id" '
+    .[] | select(.["before-cutoff"] and .status == "active" and .id != $current) | .id')
+  while IFS= read -r token_id; do
+    [[ -z "$token_id" ]] && continue
+    if [[ "$revoke_mode" == dry-run ]]; then
+      result="would revoke"
+    elif [[ ! "$token_id" =~ ^at-[A-Za-z0-9]+$ ]]; then
+      result="failed (invalid token ID)"
+    else
+      status_code=$(api_delete "https://app.terraform.io/api/v2/authentication-tokens/$token_id")
+      if [[ "$status_code" == 204 ]]; then
+        result="revoked"
+      else
+        result="failed (HTTP ${status_code:-000})"
+        revoke_failed=$((revoke_failed + 1))
+      fi
+    fi
+    results=$(printf '%s' "$results" | jq -c --arg id "$token_id" --arg r "$result" '. + {($id): $r}')
+  done <<< "$candidates"
+  report=$(printf '%s' "$report" | jq -c --argjson results "$results" --arg current "$current_token_id" '
+    map(. + {revocation: ($results[.id] //
+      (if .id == $current and .["before-cutoff"] and .status == "active" then "skipped (token in use)" else null end))})')
+fi
+
 generated_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 cutoff_utc=$(date -u -r "$cutoff" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$cutoff" +%Y-%m-%dT%H:%M:%SZ)
 script_sha256=$(sha256 < "${BASH_SOURCE[0]}")
@@ -164,9 +228,10 @@ document=$(jq -n \
   --arg cutoff_date "$CUTOFF_DATE" --arg cutoff_utc "$cutoff_utc" \
   --arg zone "$(date +%Z) $(date +%z)" --arg sort "$SORT_BY" \
   --arg script_sha256 "$script_sha256" --arg response_sha256 "$response_sha256" \
-  --arg script_name "$(basename "${BASH_SOURCE[0]}")" '
+  --arg script_name "$(basename "${BASH_SOURCE[0]}")" --arg revoke_mode "$revoke_mode" '
+  def count(f): [$tokens[] | select(.revocation != null and (.revocation | f))] | length;
   {
-    report: {
+    report: ({
       user: $user,
       "generated-at": $generated_at,
       "generated-on-host": $host,
@@ -181,7 +246,15 @@ document=$(jq -n \
       "api-response-sha256": $response_sha256,
       "total-tokens": ($tokens | length),
       "tokens-before-cutoff": ([$tokens[] | select(.["before-cutoff"])] | length)
-    },
+    } + (if $revoke_mode == "none" then {} else {
+      revocation: {
+        mode: $revoke_mode,
+        "would-revoke": count(. == "would revoke"),
+        revoked: count(. == "revoked"),
+        failed: count(startswith("failed")),
+        skipped: count(startswith("skipped"))
+      }
+    } end)),
     tokens: $tokens
   }')
 
@@ -192,6 +265,10 @@ fi
 
 if [[ "$OUTPUT_JSON" == true ]]; then
   printf '%s\n' "$document"
+  if [[ "$revoke_failed" -ne 0 ]]; then
+    echo "Error: $revoke_failed token(s) could not be revoked." >&2
+    exit 1
+  fi
   exit 0
 fi
 
@@ -206,12 +283,15 @@ details=$(printf '%s' "$document" | jq -r '
   "Script SHA-256:       \($r["script-sha256"])",
   "API response SHA-256: \($r["api-response-sha256"])"
 ')
-rows=$(printf '%s' "$report" | jq -r '
+rows=$(printf '%s' "$report" | jq -r --arg revoke "$REVOKE" '
   def clean: if . == null or . == "" then "-" else tostring | gsub("[\u0001-\u001f\u007f]"; " ") end;
   .[] | [.id, .description, .["created-at"], .["last-used-at"], .["expired-at"], .status,
-         (if .["before-cutoff"] then "BEFORE " + $d else "-" end)] | map(clean) | @tsv
+         (if .["before-cutoff"] then "BEFORE " + $d else "-" end)] +
+        (if $revoke == "true" then [.revocation] else [] end) | map(clean) | @tsv
 ' --arg d "$CUTOFF_DATE")
 flags=$(printf '%s' "$report" | jq -r '.[] | .["before-cutoff"]')
+table_header='ID\tDESCRIPTION\tCREATED\tLAST USED\tEXPIRES\tSTATUS\tFLAG'
+[[ "$REVOKE" == true ]] && table_header="$table_header\\tACTION"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
   highlight=$'\033[1;33m'
@@ -230,7 +310,7 @@ echo "$total tokens total, $before created before $CUTOFF_DATE (marked with * an
 echo
 
 if [[ "$total" -gt 0 ]]; then
-  table=$(printf 'ID\tDESCRIPTION\tCREATED\tLAST USED\tEXPIRES\tSTATUS\tFLAG\n%s\n' "$rows" |
+  table=$(printf "$table_header\\n%s\\n" "$rows" |
     column -t -s $'\t')
   line_number=0
   while IFS= read -r line; do
@@ -243,4 +323,20 @@ if [[ "$total" -gt 0 ]]; then
     fi
     line_number=$((line_number + 1))
   done <<< "$table"
+fi
+
+case "$revoke_mode" in
+  dry-run)
+    echo
+    echo "Dry run: $(printf '%s' "$report" | jq '[.[] | select(.revocation == "would revoke")] | length') active token(s) created before $CUTOFF_DATE would be revoked. Nothing was changed."
+    echo "Re-run with --revoke --yes to revoke them. The token used to run this script is never revoked."
+    ;;
+  revoke)
+    echo
+    echo "Revoked $(printf '%s' "$report" | jq '[.[] | select(.revocation == "revoked")] | length') token(s); $revoke_failed failed."
+    ;;
+esac
+if [[ "$revoke_failed" -ne 0 ]]; then
+  echo "Error: $revoke_failed token(s) could not be revoked." >&2
+  exit 1
 fi
