@@ -1,5 +1,11 @@
 # HCP Terraform user token inventory
 
+> **⚠️ WARNING: This tool does not list all user tokens in an organization.**
+> **It reports only the tokens of the one user whose API token is supplied, so
+> each user must run it themselves, with their own user token. It cannot
+> inventory or revoke other users' tokens, and an administrator cannot run it
+> on behalf of a team.**
+
 List all token metadata for the HCP Terraform user associated with a user API
 token, sorted by expiration time (or by creation time with `--sort created`).
 The report starts with identifying details: the user's username, email, and ID,
@@ -226,6 +232,9 @@ shows a token's secret once, when you create it. To retire a token, revoke it
 on that page after confirming nothing depends on it.
 
 ## Limitations
+
+**This is not an organization-wide inventory. Each user must run the script (or
+the manual procedure) for their own account.**
 
 The [user tokens API](https://developer.hashicorp.com/terraform/cloud-docs/api-docs/user-tokens)
 only lists tokens belonging to the authenticated user; it cannot inventory
